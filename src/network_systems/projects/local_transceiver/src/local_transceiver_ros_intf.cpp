@@ -302,8 +302,54 @@ private:
 
     void handleUnsupported(uint64_t command_id, bool suppress_ack)
     {
-        // TODO(sailbot): implement the unimplemented command actions
+        // TODO(sailbot): handle future command payloads
         sendAck(command_id, false, "unsupported", suppress_ack);
+    }
+
+    void handleRemoteRestart(uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement remote restart
+        sendAck(command_id, false, "remote_restart_not_implemented", suppress_ack);
+    }
+
+    void handleSoftwareHealthCheck(uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement software health check
+        sendAck(command_id, false, "software_health_not_implemented", suppress_ack);
+    }
+
+    void handleComponentHealthCheck(
+      const Polaris::ComponentHealthCheck & check, uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement component health check
+        sendAck(
+          command_id, false, std::string("component_health_not_implemented: ") + check.component(), suppress_ack);
+    }
+
+    void handleClearWaypoints(uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement clearing waypoints/cache
+        sendAck(command_id, false, "clear_waypoints_not_implemented", suppress_ack);
+    }
+
+    void handleSetPathfindingEnabled(
+      const Polaris::SetPathfindingEnabled & pathfinding, uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement setting sail/pathfinding bit
+        sendAck(
+          command_id, false,
+          std::string("pathfinding_not_implemented: ") + (pathfinding.enabled() ? "on" : "off"), suppress_ack);
+    }
+
+    void handleSetCommunicationPeriods(
+      const Polaris::SetCommunicationPeriods & communication, uint64_t command_id, bool suppress_ack)
+    {
+        // TODO(sailbot): implement updating communication periods
+        sendAck(
+          command_id, false,
+          "communication_periods_not_implemented: send=" + std::to_string(communication.send_period_sec()) +
+            " receive=" + std::to_string(communication.receive_period_sec()),
+          suppress_ack);
     }
 
     void handleSetGlobalPath(const Polaris::SetGlobalPath & gp, uint64_t command_id, bool suppress_ack)
@@ -356,12 +402,24 @@ private:
             case Polaris::Command::kGlobalPath:
                 handleSetGlobalPath(cmd.global_path(), cmd.command_id(), suppress_ack);
                 break;
-            case Polaris::Command::kRestart:          // TODO(sailbot): implement remote restart
-            case Polaris::Command::kSoftwareHealth:   // TODO(sailbot): implement software health check
-            case Polaris::Command::kComponentHealth:  // TODO(sailbot): implement component health check
-            case Polaris::Command::kClearWaypoints:   // TODO(sailbot): implement clearing waypoints/cache
-            case Polaris::Command::kPathfinding:      // TODO(sailbot): implement setting sail/pathfinding bit
-            case Polaris::Command::kCommunication:    // TODO(sailbot): implement updating communication periods
+            case Polaris::Command::kRestart:
+                handleRemoteRestart(cmd.command_id(), suppress_ack);
+                break;
+            case Polaris::Command::kSoftwareHealth:
+                handleSoftwareHealthCheck(cmd.command_id(), suppress_ack);
+                break;
+            case Polaris::Command::kComponentHealth:
+                handleComponentHealthCheck(cmd.component_health(), cmd.command_id(), suppress_ack);
+                break;
+            case Polaris::Command::kClearWaypoints:
+                handleClearWaypoints(cmd.command_id(), suppress_ack);
+                break;
+            case Polaris::Command::kPathfinding:
+                handleSetPathfindingEnabled(cmd.pathfinding(), cmd.command_id(), suppress_ack);
+                break;
+            case Polaris::Command::kCommunication:
+                handleSetCommunicationPeriods(cmd.communication(), cmd.command_id(), suppress_ack);
+                break;
             default:
                 handleUnsupported(cmd.command_id(), suppress_ack);
                 break;
