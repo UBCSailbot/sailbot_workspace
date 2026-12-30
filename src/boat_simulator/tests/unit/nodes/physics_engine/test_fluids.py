@@ -1,10 +1,16 @@
 """Tests classes and functions in boat_simulator/nodes/physics_engine/fluids.py"""
 
+import math
+
 import numpy as np
 import pytest
 
 from boat_simulator.common.generators import ConstantGenerator, MVGaussianGenerator
-from boat_simulator.nodes.physics_engine.fluid_generation import FluidGenerator
+from boat_simulator.nodes.physics_engine.fluid_generation import (
+    FluidGenerator,
+    GaussMarkovCurrentGenerator,
+    GaussMarkovWindGenerator,
+)
 
 
 class TestFluidGenerator:
@@ -73,3 +79,51 @@ class TestFluidGenerator:
         fluid_generator = FluidGenerator(generator=vector_generator)
         calculated_direction = fluid_generator.direction
         assert np.isclose(calculated_direction, expected_direction, atol=1e-7)
+
+
+class TestGaussMarkovFluidGenerators:
+    def test_wind_steady_mode_is_constant(self):
+        gen = GaussMarkovWindGenerator(
+            base_speed_mps=6.0, base_bearing_rad=math.pi / 4, dt=0.5, q_w=0.0, q_beta=0.0
+        )
+        fg = FluidGenerator(gen)
+        v0 = fg.velocity
+        for _ in range(20):
+            assert fg.next() == v0
+        assert fg.speed == pytest.approx(6.0)
+        assert fg.direction == pytest.approx(45.0)
+
+    def test_wind_seeded_reproducibility(self):
+        fg1 = FluidGenerator(
+            GaussMarkovWindGenerator(
+                base_speed_mps=7.0, base_bearing_rad=0.2, dt=0.5, mu_w=0.2, q_w=0.5, q_beta=0.02,
+                seed=42,
+            )
+        )
+        fg2 = FluidGenerator(
+            GaussMarkovWindGenerator(
+                base_speed_mps=7.0, base_bearing_rad=0.2, dt=0.5, mu_w=0.2, q_w=0.5, q_beta=0.02,
+                seed=42,
+            )
+        )
+        for _ in range(25):
+            assert fg1.next() == fg2.next()
+
+    def test_current_clamped_and_fixed_direction(self):
+        bearing = math.radians(-60.0)
+        fg = FluidGenerator(
+            GaussMarkovCurrentGenerator(
+                base_speed_mps=0.5,
+                bearing_rad=bearing,
+                v_min_mps=0.1,
+                v_max_mps=1.2,
+                dt=1.0,
+                mu_c=0.1,
+                q_c=0.4,
+                seed=7,
+            )
+        )
+        for _ in range(100):
+            fg.next()
+            assert 0.1 - 1e-9 <= fg.speed <= 1.2 + 1e-9
+            assert fg.direction == pytest.approx(-60.0, abs=1e-6)

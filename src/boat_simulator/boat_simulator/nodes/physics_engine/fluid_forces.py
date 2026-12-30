@@ -1,16 +1,19 @@
 """This module provides functionality for computing the lift and drag forces acting on a medium."""
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 from numpy.typing import NDArray
 from rclpy.logging import get_logger
 
+from boat_simulator.common.angle_conventions import wrap_to_pi
 from boat_simulator.common.constants import (
     AIR_DENSITY,
     AIR_KINEMATIC_VISCOSITY,
+    BM_METACENTRIC_RADIUS,
     BOAT_PROPERTIES,
+    DECK_EDGE_IMMERSION_ANGLE_RAD,
     DISPLACED_VOLUME,
     EARTH_GRAVITY,
     HULL_CE_REL_TO_CG,
@@ -18,6 +21,7 @@ from boat_simulator.common.constants import (
     KEEL_CE_REL_TO_CG,
     KEEL_CHORD,
     MAST_PIVOT_CHORD_FRACTION,
+    METACENTRIC_HEIGHT,
     RUDDER_CE_REL_TO_CG,
     RUDDER_CHORD,
     SAIL_CE_REL_TO_CG,
@@ -26,13 +30,13 @@ from boat_simulator.common.constants import (
     WATER_KINEMATIC_VISCOSITY,
     WING_SAIL_CHORD,
     WINGSAIL_TO_TRIM_TAB_BOOM_LENGTH,
-    CoB_REL_COORD,
 )
 from boat_simulator.common.conventions import (
     Body,
     Force,
     Velocity,
 )
+from boat_simulator.common.hydrostatics import restoring_roll_moment
 from boat_simulator.common.types import CoeffGrid, Vec2, Vec4
 from boat_simulator.common.utils import bound_to_180
 
@@ -243,88 +247,55 @@ class MediumForceComputation:
 
 
 class HydroStaticsForceComputation:
-    """Computes the hydrostatic restoring force.
+    """Computes the hydrostatic restoring roll moment using the righting-arm formulation.
 
-    Attributes:
-        'seawater_density' (float) the density of seawater, in kilograms per
-            cubic meter.
-        'gravity' (float)) gravitational acceleration, in meters per second squared.
-        'displaced_volume' (float) the volume of water displaced by the boat at floating
-            equilibrium, in cubic meters.
-        'metacentric_height' (float) TODO get the proper calculations for ts
-        the vertical distance between the center of gravity
-        and the metacenter, in meters.
+    Delegates to :func:`boat_simulator.common.hydrostatics.restoring_roll_moment`:
+
+        K_restore = -rho * g * V * GZ(phi)
+
+    where ``GZ(phi)`` uses either an optional heeled-hydrostatics GZ table or the wall-sided
+    formula ``(GM + 0.5 * BM * tan^2(phi)) * sin(phi)`` clamped at the deck-edge immersion angle.
     """
 
-    def __init__(self):
+    def __init__(self, gz_table: Optional[NDArray[np.float64]] = None):
         self.__seawater_density = WATER_DENSITY
         self.__gravity = EARTH_GRAVITY
         self.__displaced_volume = DISPLACED_VOLUME
+        self.__gm = METACENTRIC_HEIGHT
+        self.__bm = BM_METACENTRIC_RADIUS
+        self.__deck_edge_immersion_angle_rad = DECK_EDGE_IMMERSION_ANGLE_RAD
+        self.__gz_table = gz_table
 
     def compute(self, roll_angle_rad: float) -> Vec4[Force, Body]:
-        """Computes the hydrostatic restoring force at the given roll angle
+        """Computes the hydrostatic restoring force/moment vector at the given roll angle.
 
         Args:
             roll_angle_rad (float): The boat's current roll angle, in radians.
 
         Returns:
-            Vec4[Force, Body]: The restoring force
+            Vec4[Force, Body]: Generalized restoring force [0, 0, K_restore, 0].
         """
-        gm = self.calculate_metacentric_to_cog(roll_angle_rad)
-        k_restore = (
-            -self.__seawater_density
-            * self.__gravity
-            * self.__displaced_volume
-            * gm
-            * math.sin(roll_angle_rad)
+        k_restore = restoring_roll_moment(
+            roll_angle_rad=roll_angle_rad,
+            water_density=self.__seawater_density,
+            gravity=self.__gravity,
+            displaced_volume=self.__displaced_volume,
+            gm_m=self.__gm,
+            bm_m=self.__bm,
+            deck_edge_immersion_angle_rad=self.__deck_edge_immersion_angle_rad,
+            gz_table=self.__gz_table,
         )
         _logger.debug(
             f"HydroStatics.compute: roll={roll_angle_rad:.4f} rad K_restore={k_restore:.2f} N·m"
         )
-        if not (-15.0 < roll_angle_rad < 15.0):
+        if abs(roll_angle_rad) > self.__deck_edge_immersion_angle_rad:
             _logger.warning(
-                "HydroStatics.compute: roll angle is outside the small angle approximation"
+                "HydroStatics.compute: roll angle exceeds deck-edge immersion angle "
+                f"({math.degrees(self.__deck_edge_immersion_angle_rad):.1f} deg); "
+                "clamping righting arm",
+                throttle_duration_sec=1.0,
             )
         return Vec4.from_xypr(0.0, 0.0, k_restore, 0.0)
-
-    def calculate_metacentric_to_cog(self, roll_angle_rad: float) -> float:
-        """Computes GM, the distance from the CoG to the metacenter, by rotating the
-        (body-fixed) CoG and CoB with the hull and finding where the buoyancy line
-        crosses the hull's centerline.
-
-        1. Perpendicular to the equilibrium line (y = 0) is x = 0: at zero heel the
-           buoyant force, which always acts vertically, runs straight up the hull's
-           centerline through the CoG.
-        2. Rotate the CoG (the body-frame origin) and the CoB (CoB_REL_COORD below the
-           CoG at equilibrium) by the roll angle, since both are fixed points on the
-           rigid hull.
-        3. The buoyant force's line of action is the vertical line through the rotated
-           CoB (x = x_CoB_rotated). The CoG and CoB lie on the same body-frame line
-           (the centerline), so the rotated CoG-CoB line already passes through that
-           vertical line at the rotated CoB itself: that is the metacenter M.
-        4. GM is the distance from the rotated CoG to M.
-
-        Args:
-            roll_angle_rad (float): The boat's current roll angle, in radians.
-
-        Returns:
-            float: GM, in meters.
-        """
-        rotation = np.array(
-            [
-                [math.cos(roll_angle_rad), -math.sin(roll_angle_rad)],
-                [math.sin(roll_angle_rad), math.cos(roll_angle_rad)],
-            ]
-        )
-
-        cog_body = np.array([0.0, 0.0])
-        cob_body = np.array([0.0, -CoB_REL_COORD])
-
-        cog_rotated = rotation @ cog_body
-        metacenter = rotation @ cob_body
-
-        gm = float(np.linalg.norm(metacenter - cog_rotated))
-        return gm
 
 
 class AeroDynamicsForceComputation:
@@ -390,17 +361,23 @@ class AeroDynamicsForceComputation:
             Tuple[float, float]: A tuple of (V_aw, theta), the apparent wind speed in meters
                 per second, and the apparent wind angle off the bow in radians.
         """
+        # Apparent wind = air velocity minus boat velocity in the body frame (Conventions §2.4.1).
+        # w_x, w_y rotate the flow-toward true wind vector from NED into FRD body coordinates.
         u, v = boat_velocity.x, boat_velocity.y
-
         gamma_w = true_wind_bearing_rad - heading_rad
-        u_aw = u - true_wind_speed * math.cos(gamma_w)
-        v_aw = v - true_wind_speed * math.sin(gamma_w)
-        V_aw = math.sqrt(u_aw**2 + v_aw**2)
+        w_x = true_wind_speed * math.cos(gamma_w)
+        w_y = true_wind_speed * math.sin(gamma_w)
+        u_aw = w_x - u
+        v_aw = w_y - v
+        v_aw_mag = math.hypot(u_aw, v_aw)
         theta = math.atan2(v_aw, u_aw)
-        return V_aw, theta
+        return v_aw_mag, theta
 
     def net_pitching_moment(self, alpha_rad: float, v_aw: float, delta_tab_rad: float) -> float:
-        """Sets up the equation for the net pitching moment (or rather it gives the value).
+        """Evaluates the net aerodynamic pitching moment about the mast pivot M_net(alpha).
+
+        Positive M_net corresponds to a restoring moment that tends to reduce alpha, so a
+        stable equilibrium satisfies ``M_net(alpha) = 0`` with ``dM_net/dalpha > 0``.
 
         Args:
             alpha_rad (float): Wing angle of attack, in radians.
@@ -409,27 +386,33 @@ class AeroDynamicsForceComputation:
 
         Returns:
             float: The net pitching moment M_net(alpha), in newton meters.
-                we want this to be 0
         """
+        if v_aw <= 0.0:
+            return 0.0
+
         _logger.debug("Computing wing sail net pitching moment")
         lift_n, drag_n, _ = self.__wing.compute(
             Vec2.from_xy(v_aw * math.cos(alpha_rad), v_aw * math.sin(alpha_rad)),
-            0.0,  # double check this maths out properly
+            0.0,
         )
         x_cop = self.__chord_m * (0.195 + 0.305 * abs(math.sin(alpha_rad)))
         n_perp = lift_n * math.cos(alpha_rad) + drag_n * math.sin(alpha_rad)
         m_wing = n_perp * (x_cop - self.__mast_pivot_chord_m)
 
-        alpha_tab_rad = alpha_rad - delta_tab_rad
+        alpha_tab_rad = wrap_to_pi(alpha_rad - delta_tab_rad)
         lift_coefficient, _, tab_area = self.__tab.interpolate(math.degrees(alpha_tab_rad), v_aw)
         l_tab = 0.5 * self.__air_density * v_aw**2 * tab_area * lift_coefficient
         m_tab = l_tab * self.__boom_length_m
         return m_wing + m_tab
 
-    def solve_wing_angle(  # double check ts
+    def solve_wing_angle(
         self, v_aw: float, delta_tab_rad: float, alpha_guess_rad: float = 0.0
     ) -> float:
-        """Solves for the wing's equilibrium angle of attack.
+        """Solves for the free-rotating wing's stable equilibrium angle of attack alpha(delta_tab).
+
+        Scans ``[-pi/2, pi/2]`` for sign changes on the stable branch (where ``M_net`` crosses
+        from negative to positive, i.e. restoring slope), picks the bracket closest to
+        ``alpha_guess_rad`` (warm-start), and refines with bisection.
 
         Args:
             v_aw (float): The apparent wind speed, in meters per second (m/s).
@@ -439,25 +422,59 @@ class AeroDynamicsForceComputation:
         Returns:
             float: The solved wing angle of attack alpha, in radians.
         """
-        low, high = -math.pi / 2, math.pi / 2
-        f_low = self.net_pitching_moment(low, v_aw, delta_tab_rad)
-        f_high = self.net_pitching_moment(high, v_aw, delta_tab_rad)
-        if f_low * f_high > 0:
-            _logger.error(
-                "solve_wing_angle: no sign change on [-90, 90] deg bracket, "
-                "returning previous alpha unchanged"
-            )
-            return alpha_guess_rad
+        if v_aw <= 1e-9:
+            return 0.0
 
-        for i in range(50):
+        # Fast path: check a small bracket around the warm-start guess first (covers 99%+ of
+        # consecutive timesteps where alpha changes smoothly) on the stable branch.
+        half_span = 0.15  # ~8.6 deg
+        guess_lo = max(-0.5 * math.pi, alpha_guess_rad - half_span)
+        guess_hi = min(0.5 * math.pi, alpha_guess_rad + half_span)
+        f_guess_lo = self.net_pitching_moment(guess_lo, v_aw, delta_tab_rad)
+        f_guess_hi = self.net_pitching_moment(guess_hi, v_aw, delta_tab_rad)
+        if f_guess_lo <= 0.0 and f_guess_hi >= 0.0 and (f_guess_lo < 0.0 or f_guess_hi > 0.0):
+            low, high, f_low = guess_lo, guess_hi, f_guess_lo
+        else:
+            # Fallback: full scan for stable-branch brackets (M_net crosses from <= 0 to > 0).
+            grid = np.linspace(-0.5 * math.pi, 0.5 * math.pi, 37)
+            vals = [self.net_pitching_moment(float(a), v_aw, delta_tab_rad) for a in grid]
+
+            stable_brackets: list[Tuple[float, float, float, float]] = []
+            any_brackets: list[Tuple[float, float, float, float]] = []
+            for idx in range(len(grid) - 1):
+                a_lo, a_hi = float(grid[idx]), float(grid[idx + 1])
+                f_lo, f_hi = vals[idx], vals[idx + 1]
+                if f_lo == 0.0:
+                    if idx == 0 or vals[idx - 1] < 0.0 < f_hi:
+                        return a_lo
+                if f_lo <= 0.0 and f_hi >= 0.0 and (f_lo < 0.0 or f_hi > 0.0):
+                    stable_brackets.append((a_lo, a_hi, f_lo, f_hi))
+                elif f_lo * f_hi <= 0.0 and (f_lo != 0.0 or f_hi != 0.0):
+                    any_brackets.append((a_lo, a_hi, f_lo, f_hi))
+
+            candidates = stable_brackets if stable_brackets else any_brackets
+            if not candidates:
+                _logger.error(
+                    "solve_wing_angle: no sign change on [-90, 90] deg bracket, "
+                    "returning previous alpha unchanged"
+                )
+                return alpha_guess_rad
+
+            # Warm-start: pick the bracket whose midpoint is closest to the previous alpha.
+            low, high, f_low, _ = min(
+                candidates, key=lambda b: abs(0.5 * (b[0] + b[1]) - alpha_guess_rad)
+            )
+
+        mid = 0.5 * (low + high)
+        for _ in range(50):
             mid = 0.5 * (low + high)
             f_mid = self.net_pitching_moment(mid, v_aw, delta_tab_rad)
-            if f_low * f_mid <= 0:
-                high, f_high = mid, f_mid
+            if f_mid == 0.0 or abs(high - low) < 1e-6:
+                break
+            if f_low * f_mid <= 0.0:
+                high = mid
             else:
                 low, f_low = mid, f_mid
-            if abs(high - low) < 1e-6:
-                break
         return mid
 
     def compute(
@@ -467,37 +484,47 @@ class AeroDynamicsForceComputation:
         aw_angle_rad: float,
         wing_angle_of_attack_rad: float,
     ) -> Vec4[Force, Body]:
-        """Computes the wingsail's force.
+        """Computes the wingsail's generalized force and moment vector in the body frame.
 
         Args:
             roll_rad (float): phi, the boat's current roll angle, in radians.
             aw_vel_mps (float): V_aw, the apparent wind speed at the sail, in meters per second.
-            aw_angle_rad (float): theta, the apparent wind angle off the bow, in radians.
-            wing_angle_of_attack_rad (float): alpha, the wing's equilibrium angle of attack, in
-                radians.
+            aw_angle_rad (float): theta, the apparent wind flow direction off the bow
+                (``atan2(v_aw, u_aw)`` where ``theta = 0`` flows stern->bow), in radians.
+            wing_angle_of_attack_rad (float): alpha, the free-rotating wing's equilibrium angle
+                of attack relative to the apparent wind, in radians.
 
         Returns:
             Vec4[Force, Body]: Surge force, sway force, roll moment, and yaw moment
             in newtons for the first two and newton meters for the last two.
         """
+        if aw_vel_mps <= 0.0:
+            return Vec4.from_xypr(0.0, 0.0, 0.0, 0.0)
 
         _logger.debug("Computing wingsail force")
-        lift_n, drag_n, attack_deg = self.__wing.compute(
-            Vec2.from_xy(aw_vel_mps * math.cos(aw_angle_rad), aw_vel_mps * math.sin(aw_angle_rad)),
-            math.degrees(wing_angle_of_attack_rad),
+        # Evaluate the NACA 0018 polar at the wing's solved angle of attack alpha (NOT theta).
+        lift_n, drag_n, _ = self.__wing.compute(
+            Vec2.from_xy(
+                aw_vel_mps * math.cos(wing_angle_of_attack_rad),
+                aw_vel_mps * math.sin(wing_angle_of_attack_rad),
+            ),
+            0.0,
         )
 
-        # Force and Moment calculations. The transverse aero force g_s is horizontal (the
-        # wind is horizontal), so its body-frame y component — and with it the roll and yaw
-        # moments — attenuates by cos(roll) as the boat heels. K = −z_s·F_y because z_s is
-        # negative (CE above the CG in the z-down body frame), which heels the boat away
-        # from the wind and self-limits: the heeling moment vanishes at 90° of heel while
-        # the hydrostatic restoring moment peaks.
-        x_s = lift_n * math.sin(aw_angle_rad) - drag_n * math.cos(aw_angle_rad)
-        g_s = lift_n * math.cos(aw_angle_rad) + drag_n * math.sin(aw_angle_rad)
-        y_s = g_s * math.cos(roll_rad)
-        k_s = -g_s * self.__z_s * math.cos(roll_rad)
-        n_s = g_s * self.__x_s * math.cos(roll_rad)
+        # Drag acts along the apparent airflow direction (cos theta, sin theta).
+        # Lift acts perpendicular to the apparent airflow (-sin theta, cos theta):
+        #   - Starboard beam wind (theta = -pi/2) with positive alpha -> +x forward thrust,
+        #     -y portward (leeward) drag/side force, negative roll (heel to port).
+        #   - Running dead downwind (theta = 0) -> +D forward thrust.
+        #   - Dead into wind (theta = pi) -> -D aft drag.
+        # Horizontal aero side force attenuates by cos(roll) on the heeled wing; K = -z_s * Y_s
+        # with z_s < 0 (CE above CG in FRD z-down) heels the boat away from the wind.
+        cos_roll = math.cos(roll_rad)
+        x_s = -lift_n * math.sin(aw_angle_rad) + drag_n * math.cos(aw_angle_rad)
+        f_y = lift_n * math.cos(aw_angle_rad) + drag_n * math.sin(aw_angle_rad)
+        y_s = f_y * cos_roll
+        k_s = -f_y * self.__z_s * cos_roll
+        n_s = f_y * self.__x_s * cos_roll
         return Vec4.from_xypr(x_s, y_s, k_s, n_s)
 
 
@@ -608,14 +635,18 @@ class HydroDynamicsForceComputation:
         return c_a
 
     def hull_force(self, v_r: Vec4[Velocity, Body], roll_rad: float) -> Vec4[Force, Body]:
-        """Calculates hull forces and moments.
+        """Calculates hydrodynamic drag forces and moments on the hull.
+
+        Drag always acts in the direction of the water flow relative to the hull (opposing the
+        hull's velocity through the water), and moments follow ``r_h x F_h`` in FRD so hull drag
+        is strictly dissipative (``tau_h · v_r <= 0`` for all velocities and roll angles).
 
         Args:
             v_r (Vec4[Velocity, Body]): relative water velocity.
-            roll_rad (Float): roll angle in radians.
+            roll_rad (float): roll angle in radians.
 
         Returns:
-            Vec4[Force, Body]: hull forces and moments.
+            Vec4[Force, Body]: hull forces and moments [X, Y, K, N].
         """
         u, v, p, r = v_r.x, v_r.y, v_r.p, v_r.r
 
@@ -629,28 +660,46 @@ class HydroDynamicsForceComputation:
             )
             cos_roll = math.copysign(MIN_HULL_COS_ROLL, cos_roll)
 
+        # Water velocity relative to the hull CE (negative of CE velocity through water).
         u_h = -u + r * self.__y_h
         v_h = (-v - r * self.__x_h + p * self.__z_h) / cos_roll
 
-        water_speed_rel_to_hull = math.sqrt(u_h**2 + v_h**2)
-
-        alpha_h = math.atan2(v_h, -u_h)
+        water_speed_rel_to_hull = math.hypot(u_h, v_h)
+        if water_speed_rel_to_hull == 0.0:
+            return Vec4.from_xypr(0.0, 0.0, 0.0, 0.0)
 
         h_d = self.__hull_r1 * water_speed_rel_to_hull**2 + self.__hull_r2
 
         _logger.debug(f"water_speed_rel_to_hull={water_speed_rel_to_hull} h_d={h_d} u={v_r.x}")
 
-        # Force and Moment calculations
-        x = h_d * math.cos(alpha_h)
-        y = -h_d * math.sin(alpha_h) * math.cos(roll_rad)
-        k = y * self.__z_h
-        n = -y * self.__x_h
+        # Drag acts along the relative water flow (u_h, v_h); moments follow r_h x F_h in FRD:
+        #   K = -z_h * Y,  N = x_h * Y - y_h * X.
+        x = h_d * (u_h / water_speed_rel_to_hull)
+        y = h_d * (v_h / water_speed_rel_to_hull) * math.cos(roll_rad)
+        k = -y * self.__z_h
+        n = y * self.__x_h - x * self.__y_h
         return Vec4.from_xypr(x, y, k, n)
+
+    @staticmethod
+    def _fold_symmetric_foil_aoa(alpha_rad: float) -> float:
+        """Folds an angle of attack in ``[-pi, pi]`` into ``[-pi/2, pi/2]`` using symmetric-foil
+        rear-quadrant symmetry ``Cl(pi - a) = -Cl(a)``, ``Cd(pi - a) = Cd(a)`` so the rudder and
+        keel remain physically active when moving slowly with large leeway or backing astern.
+        """
+        wrapped = wrap_to_pi(alpha_rad)
+        if abs(wrapped) <= 0.5 * math.pi:
+            return wrapped
+        return math.copysign(math.pi - abs(wrapped), -wrapped)
 
     def rudder_force(
         self, v_r: Vec4[Velocity, Body], roll_rad: float, delta_r_rad: float
     ) -> Vec4[Force, Body]:
-        """Calculates rudder forces and moments.
+        """Calculates rudder hydrodynamic forces and moments.
+
+        Positive ``delta_r_rad`` (CCW looking from above, trailing edge to starboard) generates a
+        portward lift force at the stern (``x_r < 0``), producing a positive (CW / starboard) yaw
+        moment when moving forward. Lift and drag are resolved relative to the local inflow angle
+        ``beta_r`` so lift does zero net work and drag always opposes motion.
 
         Args:
             v_r (Vec4[Velocity, Body]): relative water velocity.
@@ -658,15 +707,23 @@ class HydroDynamicsForceComputation:
             delta_r_rad (float): rudder deflection in radians.
 
         Returns:
-            Vec4[Force, Body]: rudder forces and moments.
+            Vec4[Force, Body]: rudder forces and moments [X, Y, K, N].
         """
-
         u, v, p, r = v_r.x, v_r.y, v_r.p, v_r.r
-        u_r = -u
-        v_r_new = -v - r * self.__x_r + p * self.__z_r
-        water_speed_rel_to_rudder = math.sqrt(u_r**2 + v_r_new**2)
-        beta_r = math.atan2(v_r_new, u_r)
-        alpha_r = beta_r + delta_r_rad
+        cos_roll = math.cos(roll_rad)
+        # Normal velocity of the rudder CE through the water in the tilted foil plane.
+        u_ce = u
+        v_ce = (v + r * self.__x_r) * cos_roll - p * self.__z_r
+        u_w = -u_ce
+        v_w = -v_ce
+        water_speed_rel_to_rudder = math.hypot(u_w, v_w)
+        if water_speed_rel_to_rudder == 0.0:
+            return Vec4.from_xypr(0.0, 0.0, 0.0, 0.0)
+
+        # Flow sideslip angle relative to boat centerline (0 when moving straight forward,
+        # negative when slipping starboard).
+        beta_r = math.atan2(v_w, -u_w)
+        alpha_r = self._fold_symmetric_foil_aoa(beta_r - delta_r_rad)
 
         _logger.debug("Computing rudder force")
         lift_n, drag_n, _ = self.__rudder.compute(
@@ -677,37 +734,42 @@ class HydroDynamicsForceComputation:
             0.0,
         )
 
-        # Force and Moment calculations
-        x = lift_n * math.sin(alpha_r) - drag_n * math.cos(alpha_r)
-        y = (lift_n * math.cos(alpha_r) + drag_n * math.sin(alpha_r)) * math.cos(roll_rad)
-        k = -(lift_n * math.cos(alpha_r) + drag_n * math.sin(alpha_r)) * self.__z_r
-        n = (
-            (lift_n * math.cos(alpha_r) + drag_n * math.sin(alpha_r))
-            * self.__x_r
-            * math.cos(roll_rad)
-        )
+        # Resolve lift (perpendicular to local flow beta_r) and drag (parallel to local flow).
+        x = lift_n * math.sin(beta_r) - drag_n * math.cos(beta_r)
+        f_y = lift_n * math.cos(beta_r) + drag_n * math.sin(beta_r)
+        y = f_y * cos_roll
+        k = -f_y * self.__z_r
+        n = f_y * self.__x_r * cos_roll
         return Vec4.from_xypr(x, y, k, n)
 
     def keel_force(self, v_r: Vec4[Velocity, Body], roll_rad: float) -> Vec4[Force, Body]:
-        """Calculates keel forces and moments.
+        """Calculates keel hydrodynamic forces and moments.
+
+        The keel is a fixed symmetric hydrofoil (zero deflection) at ``(x_k, 0, z_k)`` with
+        ``z_k > 0`` (below the CG in FRD). Its inflow velocity is projected into the heeled foil
+        plane so the generalized force mapping is the exact transpose of the velocity mapping,
+        guaranteeing lift does zero net work and drag always dissipates energy
+        (``tau_k · v_r = -V_k * D_k <= 0``).
 
         Args:
             v_r (Vec4[Velocity, Body]): relative water velocity.
             roll_rad (float): roll angle in radians.
 
         Returns:
-            Vec4[Force, Body]: keel forces and moments.
+            Vec4[Force, Body]: keel forces and moments [X, Y, K, N].
         """
-        # The keel is a fixed foil, so this mirrors rudder_force with zero deflection: the
-        # water velocity relative to the keel is the negated velocity of the keel's centre
-        # of effort through the water, and the force decomposition is identical. The signs
-        # matter dynamically — they make the keel *oppose* roll rate and leeway (damping);
-        # flipping any of them turns the keel into an energy source that pumps roll.
         u, v, p, r = v_r.x, v_r.y, v_r.p, v_r.r
-        u_k = -u
-        v_k = -v - r * self.__x_k + p * self.__z_k
-        water_speed_rel_to_keel = math.hypot(u_k, v_k)
-        alpha_k = math.atan2(v_k, u_k)
+        cos_roll = math.cos(roll_rad)
+        u_ce = u
+        v_ce = (v + r * self.__x_k) * cos_roll - p * self.__z_k
+        u_w = -u_ce
+        v_w = -v_ce
+        water_speed_rel_to_keel = math.hypot(u_w, v_w)
+        if water_speed_rel_to_keel == 0.0:
+            return Vec4.from_xypr(0.0, 0.0, 0.0, 0.0)
+
+        beta_k = math.atan2(v_w, -u_w)
+        alpha_k = self._fold_symmetric_foil_aoa(beta_k)
 
         _logger.debug("Computing keel force")
         lift_n, drag_n, _ = self.__keel.compute(
@@ -718,15 +780,11 @@ class HydroDynamicsForceComputation:
             0.0,
         )
 
-        # Force and Moment calculations
-        x = lift_n * math.sin(alpha_k) - drag_n * math.cos(alpha_k)
-        y = (lift_n * math.cos(alpha_k) + drag_n * math.sin(alpha_k)) * math.cos(roll_rad)
-        k = -(lift_n * math.cos(alpha_k) + drag_n * math.sin(alpha_k)) * self.__z_k
-        n = (
-            (lift_n * math.cos(alpha_k) + drag_n * math.sin(alpha_k))
-            * self.__x_k
-            * math.cos(roll_rad)
-        )
+        x = lift_n * math.sin(beta_k) - drag_n * math.cos(beta_k)
+        f_y = lift_n * math.cos(beta_k) + drag_n * math.sin(beta_k)
+        y = f_y * cos_roll
+        k = -f_y * self.__z_k
+        n = f_y * self.__x_k * cos_roll
         return Vec4.from_xypr(x, y, k, n)
 
     def compute(
