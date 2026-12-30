@@ -127,15 +127,15 @@ class BoatKinematics:
     def kinematics_jacobian(self, eta: Vec4[Position, NED]) -> NDArray[np.float64]:
         """Builds J(η), which maps the body velocity ν to the NED-frame pose rates η̇.
 
-        For the 4-DOF state η = [x, y, φ, ψ]::
+        For the 4-DOF state η = [N, E, φ, ψ] (van Tonder Eq. 9)::
 
-            J(η) = ⎡ cos ψ  −sin ψ·cos φ  0    0   ⎤
-                   ⎢ sin ψ   cos ψ·cos φ  0    0   ⎥
-                   ⎢   0         0        1    0   ⎥
-                   ⎣   0         0        0  cos φ ⎦
+            J(η) = ⎡ cos ψ  −sin ψ   0     0   ⎤
+                   ⎢ sin ψ   cos ψ   0     0   ⎥
+                   ⎢   0       0     1     0   ⎥
+                   ⎣   0       0     0   cos φ ⎦
 
         Args:
-            eta (Vec4[Position, NED]): η, the boat's pose [x, y, φ, ψ].
+            eta (Vec4[Position, NED]): η, the boat's pose [N, E, φ, ψ].
 
         Returns:
             NDArray[np.float64]: the 4x4 J(η) matrix.
@@ -144,8 +144,8 @@ class BoatKinematics:
         c_psi, s_psi = math.cos(eta.r), math.sin(eta.r)
         return np.array(
             [
-                [c_psi, -s_psi * c_phi, 0.0, 0.0],
-                [s_psi, c_psi * c_phi, 0.0, 0.0],
+                [c_psi, -s_psi, 0.0, 0.0],
+                [s_psi, c_psi, 0.0, 0.0],
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, c_phi],
             ],
@@ -168,24 +168,8 @@ class BoatKinematics:
             Ė = u·sin ψ + v·cos ψ
             φ̇ = p
             ψ̇ = r·cos φ
-
-        The cos(φ) term on the last row means this is not a plain yaw rotation (it degrades near
-        φ = 90°, see the design doc's open items), so it is built by hand rather than reusing
-        `Mat4.from_rotation_yaw`.
         """
-        phi, psi = self.pose.p, self.pose.r
-        cos_psi, sin_psi = np.cos(psi), np.sin(psi)
-        jacobian: Mat4[Transformer, BodytoNED] = Mat4(
-            np.array(
-                [
-                    [cos_psi, -sin_psi, 0.0, 0.0],
-                    [sin_psi, cos_psi, 0.0, 0.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 0.0, 0.0, np.cos(phi)],
-                ]
-            )
-        )
-
+        jacobian: Mat4[Transformer, BodytoNED] = Mat4(self.kinematics_jacobian(self.pose))
         return Vec4(jacobian.data @ self.nu.data)
 
     def _compute_position(self, eta_dot: Vec4[Velocity, NED]) -> None:

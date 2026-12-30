@@ -81,6 +81,7 @@ class MockDataNode(Node):
 
         msg = DesiredHeading()
         msg.heading = helper_heading
+        msg.sail = True
 
         self.desired_heading_pub.publish(msg)
         self.get_logger().info(

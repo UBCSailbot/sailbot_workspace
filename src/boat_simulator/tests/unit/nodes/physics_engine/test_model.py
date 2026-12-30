@@ -125,11 +125,38 @@ def test_global_lat_lon_position_matches_xy_to_latlon() -> None:
     north_m, east_m = 1500.0, -800.0
     _set_pose(boat_state, x=north_m, y=east_m)
 
-    expected = xy_to_latlon(REFERENCE_LATLON, XY(x=meters_to_km(north_m), y=meters_to_km(east_m)))
+    # BoatState.pose is NED (x=North, y=East); local_pathfinding XY is ENU (x=East, y=North).
+    expected = xy_to_latlon(REFERENCE_LATLON, XY(x=meters_to_km(east_m), y=meters_to_km(north_m)))
 
     lat, lon = boat_state.global_lat_lon_position
     assert lat == pytest.approx(expected.latitude)
     assert lon == pytest.approx(expected.longitude)
+
+
+def test_global_lat_lon_north_increases_latitude_and_east_increases_longitude() -> None:
+    boat_state = make_boat_state()
+
+    _set_pose(boat_state, x=1000.0, y=0.0)  # 1 km due North
+    lat_n, lon_n = boat_state.global_lat_lon_position
+    assert lat_n > REFERENCE_LATLON.latitude
+    assert lon_n == pytest.approx(REFERENCE_LATLON.longitude, abs=1e-6)
+
+    _set_pose(boat_state, x=0.0, y=1000.0)  # 1 km due East
+    lat_e, lon_e = boat_state.global_lat_lon_position
+    assert lon_e > REFERENCE_LATLON.longitude
+    assert lat_e == pytest.approx(REFERENCE_LATLON.latitude, abs=1e-5)
+
+
+def test_apparent_wind_body_accounts_for_boat_motion_and_heading() -> None:
+    boat_state = make_boat_state()
+    _set_pose(boat_state, yaw=0.0)  # Heading North
+    _set_nu(boat_state, u=2.0, v=0.0)  # Moving North at 2 m/s
+    true_wind = Vec2[Velocity, NED].from_xy(0.0, -6.0)  # Flowing West (from East / starboard)
+
+    aw = boat_state.apparent_wind_body(true_wind)
+    # Air velocity minus boat velocity in body frame: u_aw = 0 - 2 = -2, v_aw = -6 - 0 = -6.
+    assert aw.x == pytest.approx(-2.0)
+    assert aw.y == pytest.approx(-6.0)
 
 
 # --- step() ------------------------------------------------------------------------

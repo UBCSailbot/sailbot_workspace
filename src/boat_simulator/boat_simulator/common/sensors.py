@@ -1,15 +1,15 @@
-from typing import Any, Sequence
+from typing import Any, Generic, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 
 from boat_simulator.common.angle_conventions import Heading
-from boat_simulator.common.conventions import NED, Velocity
+from boat_simulator.common.conventions import Velocity
 from boat_simulator.common.generators import (
     GaussianGenerator,
     MVGaussianGenerator,
 )
-from boat_simulator.common.types import Vec2
+from boat_simulator.common.types import Frame, Vec2
 
 
 class Sensor:
@@ -77,17 +77,16 @@ class Sensor:
                 Available keys: {self.__annotations__}")
 
 
-class SimWindSensor:
-    """Simulates a single wind sensor that adds Gaussian measurement noise to true wind.
+class SimWindSensor(Generic[Frame]):
+    """Simulates a single wind sensor that adds Gaussian measurement noise to a 2D wind vector.
 
-    True wind is a 2D velocity vector (x, y) in km/h. Each access to `.wind` returns a
-    freshly-sampled noisy reading when noise is enabled, so callers can gather statistics
-    over many reads without needing to reset the true wind.
+    Each access to `.wind` returns a freshly-sampled noisy reading when noise is enabled, so
+    callers can gather statistics over many reads without needing to reset the underlying wind.
     """
 
     def __init__(
         self,
-        wind: Vec2[Velocity, NED],
+        wind: Vec2[Velocity, Frame],
         noise_stdev: Sequence[float] = (1.0, 1.0),
         enable_noise: bool = False,
     ) -> None:
@@ -98,16 +97,16 @@ class SimWindSensor:
         self._true_wind = wind
 
     @property
-    def wind(self) -> Vec2[Velocity, NED]:
+    def wind(self) -> Vec2[Velocity, Frame]:
         """Returns the sensor reading: true wind plus Gaussian noise if enabled."""
-        noise: Vec2[Velocity, NED] = Vec2(
+        noise: Vec2[Velocity, Frame] = Vec2(
             self._noise_gen.next() if self._enable_noise else np.zeros(2)
         )
         return self._true_wind + noise
 
     @wind.setter
-    def wind(self, wind: Vec2[Velocity, NED]) -> None:
-        """Updates the true wind vector."""
+    def wind(self, wind: Vec2[Velocity, Frame]) -> None:
+        """Updates the underlying wind vector."""
         self._true_wind = wind
 
 
@@ -191,7 +190,7 @@ class SimGPS(Sensor):
     @property  # type: ignore
     def speed(self) -> float:
         return (
-            self._speed + self.speed_noisemaker.next()  # type: ignore
+            max(0.0, float(self._speed + self.speed_noisemaker.next()))  # type: ignore
             if self.enable_noise
             else self._speed
         )

@@ -1,5 +1,6 @@
 """Constants used across the boat simulator package."""
 
+import math
 import os
 from dataclasses import dataclass
 from enum import Enum
@@ -135,23 +136,17 @@ WATER_KINEMATIC_VISCOSITY = 1.05e-6
 # Gravity in m/s
 EARTH_GRAVITY = 9.81
 
-# TODO: Center of Bouyancy guess. Please provide the correct point at Equilibrium
-CoB_REL_COORD = 0.5
+# Metacentric stability constants (see Polaris Metacentric Stability Confluence page)
+# TODO: Replace placeholders with values from hull hydrostatics / dock roll-decay test.
+METACENTRIC_HEIGHT = 0.3  # GM, units: meters
+BM_METACENTRIC_RADIUS = 0.9  # BM = I_wp / V, units: meters
+DECK_EDGE_IMMERSION_ANGLE_RAD = math.radians(30.0)  # Wall-sided clamp angle, units: radians
 
-# Metacentric height used in testing
-METACENTRIC_HEIGHT = 0.5  # Units: meters
-
-# The mean chord from the real wingsail geometry.
-WING_SAIL_CHORD = 1.0  # Units: meters
-
-# Mean chord lengths for the trim tab
-TAB_CHORD = 0.5  # Units: meters
-
-# Mean chord lengths for the rudder
-RUDDER_CHORD = 0.25  # Units: meters
-
-# TODO: Update the keel's chord length
-KEEL_CHORD = 0.4  # Units: meters
+# Mean chord lengths for the wingsail, trim tab, rudder, and keel (units: meters)
+WING_SAIL_CHORD = 0.725  # Mean aerodynamic chord of NACA 0018 wingsail
+TAB_CHORD = 0.32  # Mean chord of NACA 0018 trim tab
+RUDDER_CHORD = 0.25  # Mean chord of NACA 0012 rudder
+KEEL_CHORD = 0.4  # Mean chord of NACA 0012 keel
 
 # Measure the distance from the mast axis to the tab's aero center.
 WINGSAIL_TO_TRIM_TAB_BOOM_LENGTH = 1.43  # Units: meters
@@ -159,20 +154,14 @@ WINGSAIL_TO_TRIM_TAB_BOOM_LENGTH = 1.43  # Units: meters
 # The mast pivot's chordwise position (~25% chord assumed).
 MAST_PIVOT_CHORD_FRACTION = 0.25  # Fraction of the wing chord, dimensionless
 
-# Measure the rudder's center of effort depth below the CG.
-RUDDER_CE_REL_TO_CG = (-1.35, 0.74)
+# Rudder center of effort relative to CG in FRD body frame: x aft (< 0), z below (> 0).
+RUDDER_CE_REL_TO_CG = (-1.35, 0.74)  # (x_r, z_r), units: meters
 
-# The wingsail CE-to-CG in (x, Z) coordinate with units: meters
-SAIL_CE_REL_TO_CG = (0.25, -1.86)  # (x_s, z_s), units: meters
-# Measure the rudder's center of effort depth below the CG.
-RUDDER_CE_REL_TO_CG = (-1.35, 0.74)
-
-# The wingsail CE-to-CG in (x, Z) coordinate with units: meters
+# Wingsail center of effort relative to CG in FRD body frame: x forward (> 0), z above (< 0).
 SAIL_CE_REL_TO_CG = (0.25, -1.86)  # (x_s, z_s), units: meters
 
-# The keel's center of effort relative to the CG. The z_k is a magic number to
-# maintain stability
-KEEL_CE_REL_TO_CG = (0.08, -1.13)  # (x_k, z_k), units: meters
+# Keel center of effort relative to CG in FRD body frame: x forward (> 0), z below (> 0).
+KEEL_CE_REL_TO_CG = (0.08, 1.13)  # (x_k, z_k), units: meters
 
 # The hull's center of Effort/Gravity relative to the boat's CG.
 HULL_CE_REL_TO_CG = (0.06, 0.0, 0.40)  # (x_h, y_h, z_h), units: meters
@@ -201,10 +190,10 @@ BOAT_PROPERTIES = BoatProperties(
     keel_lift_coeffs=airfoil_polars.KEEL_LIFT_COEFFS,
     keel_drag_coeffs=airfoil_polars.KEEL_DRAG_COEFFS,
     keel_areas=0.51,  # meters ^ 2
-    hull_drag_factor=0.5,
+    hull_drag_factor=12.0,
     mass=276.0,
     # M_RB = diag(m, m, I_xx, I_zz) — surge, sway, roll, yaw
-    inertia=Mat4(np.diag([225.0, 225.0, 175.86, 119.04])),
+    inertia=Mat4(np.diag([276.0, 276.0, 175.86, 119.04])),
     # TODO: Replace with coefficients from strip theory or CFD for the real hull.
     # M_A = diag(X_u̇, Y_v̇, K_ṗ, N_ṙ) — diagonal linearized added-mass approximation,
     # estimated from slender-hull rules of thumb relative to M_RB:
@@ -212,10 +201,11 @@ BOAT_PROPERTIES = BoatProperties(
     #   Y_v̇ ≈ 0.80–1.00·m   (sway drags a large volume of water; keel adds to it)
     #   K_ṗ ≈ 0.20–0.30·I_xx
     #   N_ṙ ≈ 0.50–0.70·I_zz
-    M_A=Mat4(np.diag([20.0, 400.0, 230.0, 300.0])),
+    M_A=Mat4(np.diag([20.0, 250.0, 45.0, 72.0])),
     # TODO: Replace with real damping coefficients from tow-tank or CFD data.
-    # D = diag(X_u, Y_v, K_p, N_r) — linear damping per DOF.
-    D=Mat4(np.diag([45.0, 180.0, 115.0, 140.0])),
+    # D = diag(X_u, Y_v, K_p, N_r) — linear viscous damping per DOF (quadratic drag is
+    # modeled explicitly by hull_drag_factor, keel_force, and rudder_force).
+    D=Mat4(np.diag([10.0, 60.0, 45.0, 40.0])),
 )
 
 

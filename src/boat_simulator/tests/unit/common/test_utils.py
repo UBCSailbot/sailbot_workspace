@@ -166,3 +166,42 @@ def test_bound_to_180(angle, isDegrees, expected_output):
 def test_bound_to_360(angle, isDegrees, expected_output):
     actual_output = utils.bound_to_360(angle, isDegrees)
     assert np.isclose(actual_output, expected_output).all()
+
+
+@pytest.mark.parametrize(
+    ("heading_rad", "expected_deg"),
+    [
+        (0.0, 0.0),
+        (math.pi / 2, 90.0),
+        (-math.pi / 2, -90.0),
+        (-math.pi, 180.0),
+        (math.pi, 180.0),
+    ],
+)
+def test_ned_heading_rad_to_helper_heading_deg(heading_rad: float, expected_deg: float) -> None:
+    deg = utils.ned_heading_rad_to_helper_heading_deg(heading_rad)
+    assert -180.0 < deg <= 180.0
+    assert deg == pytest.approx(expected_deg)
+
+
+@pytest.mark.parametrize(
+    ("u_aw", "v_aw", "expected_dir_deg"),
+    [
+        (-5.0, 0.0, 0.0),  # bow -> stern (headwind)
+        (5.0, 0.0, 180.0),  # stern -> bow (dead downwind)
+        (0.0, -5.0, 90.0),  # starboard -> port (starboard beam wind)
+        (0.0, 5.0, -90.0),  # port -> starboard (port beam wind)
+    ],
+)
+def test_apparent_wind_body_to_sensor_direction_round_trip(
+    u_aw: float, v_aw: float, expected_dir_deg: float
+) -> None:
+    direction_deg = utils.apparent_wind_body_to_sensor_direction_deg(u_aw, v_aw)
+    assert -180.0 < direction_deg <= 180.0
+    assert direction_deg == pytest.approx(expected_dir_deg)
+
+    theta_back = utils.sensor_direction_deg_to_apparent_wind_angle_rad(direction_deg)
+    expected_theta = math.atan2(v_aw, u_aw)
+    # Compare unit vectors so -pi and +pi match cleanly
+    assert math.cos(theta_back) == pytest.approx(math.cos(expected_theta), abs=1e-9)
+    assert math.sin(theta_back) == pytest.approx(math.sin(expected_theta), abs=1e-9)

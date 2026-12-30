@@ -176,6 +176,43 @@ def ned_to_body_rotation_matrix(
     return body_to_ned_rotation_matrix(roll_rad, pitch_rad, yaw_rad).T
 
 
+def ned_heading_rad_to_helper_heading_deg(heading_rad: float) -> float:
+    """Convert an internal NED heading (rad, 0 North, CW positive) to HelperHeading degrees
+    in the half-open interval ``(-180, 180]``.
+    """
+    deg = bound_to_180(rad_to_degrees(heading_rad), isDegrees=True)
+    if math.isclose(deg, -180.0, abs_tol=1e-9):
+        return 180.0
+    return float(deg)
+
+
+def apparent_wind_body_to_sensor_direction_deg(u_aw: float, v_aw: float) -> float:
+    """Convert body-frame apparent airflow ``(u_aw, v_aw)`` (air velocity minus boat velocity,
+    FRD: +x bow, +y starboard) to the ``WindSensor.direction`` convention in degrees:
+    ``0°`` means airflow travels bow->stern (``-x``), increasing CW, in ``(-180, 180]``.
+
+    Example: wind off starboard beam flows starboard->port (``u_aw=0, v_aw<0``), which maps to
+    ``+90°``.
+    """
+    if u_aw == 0.0 and v_aw == 0.0:
+        return 0.0
+    theta_rad = math.atan2(v_aw, u_aw)
+    direction_deg = bound_to_180(rad_to_degrees(theta_rad - math.pi), isDegrees=True)
+    if math.isclose(direction_deg, -180.0, abs_tol=1e-9):
+        return 180.0
+    return float(direction_deg)
+
+
+def sensor_direction_deg_to_apparent_wind_angle_rad(direction_deg: float) -> float:
+    """Inverse of :func:`apparent_wind_body_to_sensor_direction_deg`.
+
+    Converts a ``WindSensor.direction`` angle (degrees, 0° bow->stern, CW positive) to the
+    internal body-frame apparent wind vector angle ``theta = atan2(v_aw, u_aw)`` in
+    ``[-pi, pi)`` radians.
+    """
+    return float(bound_to_180(degrees_to_rad(direction_deg) + math.pi, isDegrees=False))
+
+
 def get_wind_speed(wind: Vec2[Velocity, Frame]) -> float:
     """Calculates wind speed.
 

@@ -3,6 +3,7 @@
 """The ROS node for the physics engine."""
 
 import json
+import math
 import sys
 from collections import deque
 from typing import Optional, Union
@@ -30,13 +31,17 @@ from boat_simulator.common.angle_conventions import (
     TrimTabAngle,
     saturated_rudder_angle,
     saturated_trim_tab_angle,
+    wrap_to_pi,
 )
-from boat_simulator.common.conventions import NED, Velocity
-from boat_simulator.common.generators import MVGaussianGenerator
+from boat_simulator.common.conventions import NED, Body, Velocity
 from boat_simulator.common.sensors import SimGPS, SimWindSensor
 from boat_simulator.common.types import Vec2
 from boat_simulator.common.unit_conversions import ConversionFactors
-from boat_simulator.nodes.physics_engine.fluid_generation import FluidGenerator
+from boat_simulator.nodes.physics_engine.fluid_generation import (
+    FluidGenerator,
+    GaussMarkovCurrentGenerator,
+    GaussMarkovWindGenerator,
+)
 from boat_simulator.nodes.physics_engine.model import BoatState
 from custom_interfaces.action import SimRudderActuation, SimSailTrimTabActuation
 from custom_interfaces.msg import (
@@ -161,6 +166,7 @@ class PhysicsEngineNode(Node):
         self.__publish_counter = 0
         self.__rudder_angle: RudderAngle = RudderAngle(0.0)
         self.__sail_trim_tab_angle: TrimTabAngle = TrimTabAngle(0.0)
+        self.__desired_sail_trim_tab_angle: Optional[TrimTabAngle] = None
         self.__desired_heading: Union[DesiredHeading, None] = None
 
         self.test_plan = self.get_parameter("test_plan").get_parameter_value().string_value
@@ -174,25 +180,37 @@ class PhysicsEngineNode(Node):
         )
         self.__sim_gps: Optional[SimGPS] = None
 
-        # MVGaussianGenerator expects raw numpy arrays: a 1D mean vector and a 2D covariance
-        # matrix (parsed from a string, since ROS parameters do not support 2D array types).
-        wind_mean_kmph = np.array(
+        # Derive physically smooth Gauss-Markov wind and current processes from the configured
+        # NED mean velocity (m/s) and covariance trace so gusts and current shifts evolve
+        # continuously instead of jumping as uncorrelated white noise every publish tick.
+        wind_mean_mps = np.array(
             self.get_parameter("wind_generation.mvgaussian_params.mean")
             .get_parameter_value()
             .double_array_value
         )
-        wind_cov_kmph = np.array(
+        wind_cov_mps = np.array(
             json.loads(
                 self.get_parameter("wind_generation.mvgaussian_params.cov")
                 .get_parameter_value()
                 .string_value
             )
         )
+        wind_speed_mps = float(math.hypot(wind_mean_mps[0], wind_mean_mps[1]))
+        wind_bearing_rad = float(math.atan2(wind_mean_mps[1], wind_mean_mps[0]))
+        wind_var_mps2 = max(0.0, 0.5 * float(np.trace(wind_cov_mps)))
+        mu_w = 0.2
         self.__wind_generator = FluidGenerator(
-            generator=MVGaussianGenerator(wind_mean_kmph, wind_cov_kmph)
+            generator=GaussMarkovWindGenerator(
+                base_speed_mps=wind_speed_mps,
+                base_bearing_rad=wind_bearing_rad,
+                dt=self.pub_period,
+                mu_w=mu_w,
+                q_w=2.0 * mu_w * wind_var_mps2,
+                q_beta=1e-4 if wind_var_mps2 > 0.0 else 0.0,
+            )
         )
-        self.__wind_sensor_readings_mps: deque[Vec2] = deque(maxlen=20)
-        self.__sma_wind_mps: Vec2[Velocity, NED] = Vec2.from_xy(0.0, 0.0)
+        self.__wind_sensor_readings_mps: deque[Vec2[Velocity, Body]] = deque(maxlen=20)
+        self.__sma_wind_mps: Vec2[Velocity, Body] = Vec2.from_xy(0.0, 0.0)
         current_mean_mps = np.array(
             self.get_parameter("current_generation.mvgaussian_params.mean")
             .get_parameter_value()
@@ -205,13 +223,33 @@ class PhysicsEngineNode(Node):
                 .string_value
             )
         )
+        current_speed_mps = float(math.hypot(current_mean_mps[0], current_mean_mps[1]))
+        current_bearing_rad = float(math.atan2(current_mean_mps[1], current_mean_mps[0]))
+        current_var_mps2 = max(0.0, 0.5 * float(np.trace(current_cov_mps)))
+        mu_c = 0.05
         self.__current_generator = FluidGenerator(
-            generator=MVGaussianGenerator(current_mean_mps, current_cov_mps)
+            generator=GaussMarkovCurrentGenerator(
+                base_speed_mps=current_speed_mps,
+                bearing_rad=current_bearing_rad,
+                dt=self.pub_period,
+                mu_c=mu_c,
+                q_c=2.0 * mu_c * current_var_mps2,
+            )
         )
 
+        wind_sensor_noise_stdev = list(
+            self.get_parameter("wind_sensor.gaussian_params.std_dev")
+            .get_parameter_value()
+            .double_array_value
+        )
         sim_wind_mps: Vec2[Velocity, NED] = self.__wind_generator.next()
-        self.__sim_wind_sensor = SimWindSensor(sim_wind_mps, enable_noise=True)
-        self.__latest_wind_sensor_reading_mps: Vec2[Velocity, NED] = self.__sim_wind_sensor.wind
+        apparent_wind_body_mps = self.__boat_state.apparent_wind_body(sim_wind_mps)
+        self.__sim_wind_sensor = SimWindSensor(
+            apparent_wind_body_mps,
+            noise_stdev=wind_sensor_noise_stdev,
+            enable_noise=True,
+        )
+        self.__latest_wind_sensor_reading_mps: Vec2[Velocity, Body] = self.__sim_wind_sensor.wind
 
     def __init_callback_groups(self):
         """Initializes the callback groups. Whether multithreading is enabled or not will affect
@@ -364,7 +402,6 @@ class PhysicsEngineNode(Node):
         """
         true_wind_mps = self.__wind_generator.next()
         true_current_mps = self.__current_generator.next()
-        self.__sim_wind_sensor.wind = true_wind_mps
         # The rudder/trim angles are already saturated value objects (saturation happens at the
         # actuation-feedback boundary), so they are forwarded to the boat model as-is.
 
@@ -375,6 +412,9 @@ class PhysicsEngineNode(Node):
             self.__rudder_angle,
             self.__sail_trim_tab_angle,
         )
+        # Update the simulated wind sensor with the boat-frame APPARENT wind (true wind minus
+        # boat motion), matching WindSensor.msg and Output Interface Design Spec §3.
+        self.__sim_wind_sensor.wind = self.__boat_state.apparent_wind_body(true_wind_mps)
 
     def __publish_gps(self) -> GPS:
         """Publishes mock GPS data.
@@ -399,7 +439,9 @@ class PhysicsEngineNode(Node):
             )
 
         gps_msg = self.__convert_sim_data_to_gps_msg()
-        rudder_msg = HelperHeading(heading=heading.degrees)
+        # Both /gps and /rudder (e-compass heading) report the same NED compass heading
+        # in (-180, 180] degrees (0° North, increasing CW).
+        rudder_msg = HelperHeading(heading=gps_msg.heading.heading)
 
         self.gps_pub.publish(gps_msg)
 
@@ -431,40 +473,33 @@ class PhysicsEngineNode(Node):
         msg.speed.speed = float(
             ConversionFactors.mPs_to_kmPh.value.forward_convert(self.__sim_gps.speed)
         )
-        msg.heading.heading = float(
-            Utils.ccw_straight_to_cw_north_deg(self.__sim_gps.heading.degrees)
+        # Internal boat heading is already NED (0° North, increasing CW), matching HelperHeading.
+        msg.heading.heading = Utils.ned_heading_rad_to_helper_heading_deg(
+            self.__sim_gps.heading.radians
         )
         return msg
 
     def __publish_wind_sensors(self):
-        """Publishes filtered wind sensor data using a simple moving average."""
+        """Publishes filtered apparent wind sensor data using an exact simple moving average."""
         raw_wind_mps = self.__latest_wind_sensor_reading_mps
-        k = self.__wind_sensor_readings_mps.maxlen
-        if k is None:
-            raise RuntimeError("wind sensor reading window must have a fixed size")
-        n = len(self.__wind_sensor_readings_mps)
-
-        if n < k:
-            # Queue not yet full: approximate with fixed-window weighted update
-            self.__sma_wind_mps = Vec2(
-                (self.__sma_wind_mps.data * (k - 1) + raw_wind_mps.data) / k
-            )
-        else:
-            # Queue full: incremental SMA — add new, subtract oldest [Units in meters per second]
-            oldest_mps = self.__wind_sensor_readings_mps[0]
-            self.__sma_wind_mps = Vec2(
-                self.__sma_wind_mps.data + (raw_wind_mps.data - oldest_mps.data) / k
-            )
-
         self.__wind_sensor_readings_mps.append(raw_wind_mps)
+        mean_wind = np.mean([w.data for w in self.__wind_sensor_readings_mps], axis=0)
+        self.__sma_wind_mps = Vec2(mean_wind)
 
         msg = WindSensor()
 
-        # Convert sim wind sensor data from SI to ROS message units
+        # Convert body-frame apparent wind from SI (m/s) to WindSensor.msg units/conventions:
+        # speed in km/h; direction in (-180, 180] deg (0° = bow->stern, increasing CW).
         mps_to_kmph = ConversionFactors.mPs_to_kmPh.value.forward_convert
         sma_wind_kmph = Vec2(mps_to_kmph(self.__sma_wind_mps.data))
         msg.speed.speed = float(Utils.get_wind_speed(sma_wind_kmph))
-        msg.direction = int(Utils.get_wind_direction(sma_wind_kmph))
+        msg.direction = int(
+            round(
+                Utils.apparent_wind_body_to_sensor_direction_deg(
+                    self.__sma_wind_mps.x, self.__sma_wind_mps.y
+                )
+            )
+        )
 
         self.wind_sensors_pub.publish(msg)
         self.get_logger().debug(
@@ -511,12 +546,17 @@ class PhysicsEngineNode(Node):
         msg = SimWorldState()
         msg.global_gps = gps_msg
 
+        # Convert internal NED pose [N, E, phi, psi] to SimWorldState's ENU global_pose:
+        #   position.x = East (km), position.y = North (km), yaw_enu = pi/2 - psi.
         pos_m = self.__boat_state.pose
-        msg.global_pose.position.x = float(m_to_km(pos_m.x))
-        msg.global_pose.position.y = float(m_to_km(pos_m.y))
+        msg.global_pose.position.x = float(m_to_km(pos_m.y))
+        msg.global_pose.position.y = float(m_to_km(pos_m.x))
         msg.global_pose.position.z = 0.0
 
-        quat = Utils.euler_zyx_to_quaternion(roll_rad=pos_m.p, pitch_rad=0.0, yaw_rad=pos_m.r)
+        yaw_enu_rad = wrap_to_pi(0.5 * math.pi - pos_m.r)
+        quat = Utils.euler_zyx_to_quaternion(
+            roll_rad=pos_m.p, pitch_rad=0.0, yaw_rad=yaw_enu_rad
+        )
         msg.global_pose.orientation.x = float(quat[0])
         msg.global_pose.orientation.y = float(quat[1])
         msg.global_pose.orientation.z = float(quat[2])
@@ -553,7 +593,10 @@ class PhysicsEngineNode(Node):
         self.__desired_heading = msg
 
     def __sail_trim_tab_angle_sub_callback(self, msg: SailCmd):
-        """Stores the latest trim tab angle from the controller.
+        """Stores the latest commanded (desired) trim tab angle from the wingsail controller.
+
+        The physical trim tab angle ``self.__sail_trim_tab_angle`` is updated via action feedback
+        from ``low_level_control_node`` so actuator slew limits are respected.
 
         Args:
             msg (SailCmd): The desired trim tab angle.
@@ -564,7 +607,7 @@ class PhysicsEngineNode(Node):
             .get_parameter_value()
             .double_value,
         )
-        self.__sail_trim_tab_angle = saturated_trim_tab_angle(
+        self.__desired_sail_trim_tab_angle = saturated_trim_tab_angle(
             Utils.degrees_to_rad(msg.trim_tab_angle_degrees)
         )
 
@@ -659,9 +702,12 @@ class PhysicsEngineNode(Node):
         """
         self.get_logger().debug("Initiating goal request for sail actuation action")
 
-        # Create the goal message
+        # Create the goal message from the latest commanded trim tab angle.
+        if self.__desired_sail_trim_tab_angle is None:
+            self.get_logger().debug("No desired sail trim tab command received yet; skipping goal")
+            return
         goal_msg = SimSailTrimTabActuation.Goal()
-        goal_msg.desired_angular_position = self.sail_trim_tab_angle.degrees
+        goal_msg.desired_angular_position = self.__desired_sail_trim_tab_angle.degrees
 
         action_send_goal_timeout_sec = (
             self.get_parameter("action_send_goal_timeout_sec").get_parameter_value().double_value

@@ -55,6 +55,7 @@ class BoatState:
         self.__kinematics_computation = BoatKinematics(timestep)
         self.__kinetics_computation = TotalForceComputation()
         self.__substeps = substeps
+        self.__wing_angle_of_attack_rad = 0.0
 
     def step(
         self,
@@ -100,6 +101,10 @@ class BoatState:
                 ocean_current_bearing_rad=ocean_current_bearing_rad,
                 delta_r_rad=rudder_angle.radians,
                 delta_tab_rad=trim_tab_angle.radians,
+                alpha_guess_rad=self.__wing_angle_of_attack_rad,
+            )
+            self.__wing_angle_of_attack_rad = (
+                self.__kinetics_computation.last_wing_angle_of_attack_rad
             )
             self.__kinematics_computation.step(self.nu, net_force)
 
@@ -118,6 +123,23 @@ class BoatState:
             f"rudder_angle={rudder_angle.degrees:7.2f} deg"
         )
 
+    def apparent_wind_body(self, true_wind_vel: Vec2[Velocity, NED]) -> Vec2[Velocity, Body]:
+        """Computes the apparent wind vector ``(u_aw, v_aw)`` in the boat body frame (m/s)
+        given the NED true wind velocity vector.
+        """
+        true_wind_speed_mps = math.hypot(true_wind_vel.x, true_wind_vel.y)
+        true_wind_bearing_rad = math.atan2(true_wind_vel.y, true_wind_vel.x)
+        return self.__kinetics_computation.apparent_wind_body(
+            self.__kinematics_computation,
+            true_wind_speed_mps,
+            true_wind_bearing_rad,
+        )
+
+    @property
+    def wing_angle_of_attack_rad(self) -> float:
+        """Most recently solved wingsail equilibrium angle of attack in radians."""
+        return self.__wing_angle_of_attack_rad
+
     @property
     def pose(self) -> Vec4[Position, NED]:
         """Returns the boat's current pose [N, E, phi, psi] in the global (NED) reference frame:
@@ -128,9 +150,12 @@ class BoatState:
     def global_lat_lon_position(self) -> NDArray:
         """Returns the boat's current position projected onto geographic lat/lon coordinates,
         expressed in degrees [°].
+
+        ``pose`` is NED (``x`` = North, ``y`` = East), whereas ``local_pathfinding.coord_systems``
+        ``XY`` is ENU (``x`` = East, ``y`` = North).
         """
         pos_m = self.pose
-        xy_km = XY(x=meters_to_km(pos_m.x), y=meters_to_km(pos_m.y))
+        xy_km = XY(x=meters_to_km(pos_m.y), y=meters_to_km(pos_m.x))
         latlon = xy_to_latlon(self.__reference_latlon, xy_km)
         return np.array([latlon.latitude, latlon.longitude])
 

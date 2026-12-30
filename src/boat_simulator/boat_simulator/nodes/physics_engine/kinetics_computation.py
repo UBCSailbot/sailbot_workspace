@@ -1,10 +1,13 @@
+import math
+
 from rclpy.logging import get_logger
 
 from boat_simulator.common.conventions import (
     Body,
     Force,
+    Velocity,
 )
-from boat_simulator.common.types import Vec4
+from boat_simulator.common.types import Vec2, Vec4
 from boat_simulator.nodes.physics_engine.fluid_forces import (
     AeroDynamicsForceComputation,
     HydroDynamicsForceComputation,
@@ -39,10 +42,12 @@ class TotalForceComputation:
             contribution.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.__hydrodynamics = HydroDynamicsForceComputation()
         self.__hydrostatics = HydroStaticsForceComputation()
         self.__aerodynamics = AeroDynamicsForceComputation()
+        self.__last_wing_angle_of_attack_rad: float = 0.0
+        self.__last_apparent_wind_body: Vec2[Velocity, Body] = Vec2.from_xy(0.0, 0.0)
 
     def compute_total_force(
         self,
@@ -89,6 +94,11 @@ class TotalForceComputation:
         wing_angle_of_attack_rad = self.__aerodynamics.solve_wing_angle(
             aw_vel_mps, delta_tab_rad, alpha_guess_rad
         )
+        self.__last_wing_angle_of_attack_rad = wing_angle_of_attack_rad
+        self.__last_apparent_wind_body = Vec2.from_xy(
+            aw_vel_mps * math.cos(aw_angle_rad),
+            aw_vel_mps * math.sin(aw_angle_rad),
+        )
 
         # Compute the class of forces
         hydro_force = self.__hydrodynamics.compute(rel_vel_water_mps, roll_rad, delta_r_rad)
@@ -109,3 +119,29 @@ class TotalForceComputation:
         )
 
         return total_force
+
+    def apparent_wind_body(
+        self,
+        boat_kinematics: BoatKinematics,
+        true_wind_speed_mps: float,
+        true_wind_bearing_rad: float,
+    ) -> Vec2[Velocity, Body]:
+        """Computes the apparent wind vector ``(u_aw, v_aw)`` in the boat body frame (m/s)."""
+        aw_vel_mps, aw_angle_rad = self.__aerodynamics.apparent_wind(
+            boat_kinematics.nu,
+            true_wind_speed_mps,
+            true_wind_bearing_rad,
+            boat_kinematics.pose.r,
+        )
+        return Vec2.from_xy(
+            aw_vel_mps * math.cos(aw_angle_rad),
+            aw_vel_mps * math.sin(aw_angle_rad),
+        )
+
+    @property
+    def last_wing_angle_of_attack_rad(self) -> float:
+        return self.__last_wing_angle_of_attack_rad
+
+    @property
+    def last_apparent_wind_body(self) -> Vec2[Velocity, Body]:
+        return self.__last_apparent_wind_body
