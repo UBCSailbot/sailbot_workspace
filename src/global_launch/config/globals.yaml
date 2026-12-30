@@ -46,18 +46,19 @@ low_level_control_node:
       rudder:
          disable_actuation: false
          fixed_angle_deg: 0.0
-         actuation_execution_period_sec: 0.5
+         actuation_execution_period_sec: 0.1
+         actuation_speed_deg_per_sec: 30.0
          pid:
-            kp: 0.01
-            ki: 0.01
-            kd: 0.01
-            cp: 0.01
+            kp: 1.5
+            ki: 0.1
+            kd: 1.2
+            cp: 0.0
             buffer_size: 50
       wingsail:
          disable_actuation: false
          fixed_angle_deg: 0.0
-         actuation_execution_period_sec: 0.5
-         actuation_speed_deg_per_sec: 1.0
+         actuation_execution_period_sec: 0.1
+         actuation_speed_deg_per_sec: 20.0
 physics_engine_node:
    ros__parameters:
       logging_throttle_period_sec: 2.0
@@ -71,9 +72,9 @@ physics_engine_node:
       # per publish tick so the published rate is unaffected.
       physics_timestep_sec: 0.05
       rudder:
-         actuation_request_period_sec: 10.0
+         actuation_request_period_sec: 1.0
       wingsail:
-         actuation_request_period_sec: 10.0
+         actuation_request_period_sec: 1.0
       wind_sensor:
          generator_type: gaussian
          gaussian_params:
@@ -84,12 +85,12 @@ physics_engine_node:
             value: [0.278, 0.0]
       wind_generation:
          mvgaussian_params:
-            mean: [1.389, 1.389]
-            cov: "[[1.111, 0.278], [0.278, 1.111]]"
+            mean: [3.5, 3.5]
+            cov: "[[0.25, 0.05], [0.05, 0.25]]"
       current_generation:
          mvgaussian_params:
             mean: [0.278, 0.139]
-            cov: "[[0.1389, 0.028], [0.028, 0.083]]"
+            cov: "[[0.0025, 0.0005], [0.0005, 0.0025]]"
 data_collection_node:
    ros__parameters:
       file_name: "ros_data_collection"

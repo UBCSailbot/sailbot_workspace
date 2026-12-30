@@ -79,6 +79,7 @@ class LowLevelControlNode(Node):
         """Initializes private attributes of this class that are not initialized anywhere else
         during the initialization process.
         """
+        self.__is_multithreading_enabled = True
         self.__rudder_angle = 0.0
         self.__sail_trim_tab_angle = 0.0
         self._is_rudder_action_active = False
@@ -104,6 +105,7 @@ class LowLevelControlNode(Node):
                 ("rudder.disable_actuation", rclpy.Parameter.Type.BOOL),
                 ("rudder.fixed_angle_deg", rclpy.Parameter.Type.DOUBLE),
                 ("rudder.actuation_execution_period_sec", rclpy.Parameter.Type.DOUBLE),
+                ("rudder.actuation_speed_deg_per_sec", 30.0),
                 ("rudder.pid.kp", rclpy.Parameter.Type.DOUBLE),
                 ("rudder.pid.ki", rclpy.Parameter.Type.DOUBLE),
                 ("rudder.pid.kd", rclpy.Parameter.Type.DOUBLE),
@@ -196,17 +198,34 @@ class LowLevelControlNode(Node):
     def __init_rudder_controller(self):
         current_heading = 0.0
         desired_heading = 0.0
-        current_control_ang = self.rudder_angle
+        current_control_ang = (
+            self.get_parameter("rudder.fixed_angle_deg").get_parameter_value().double_value
+        )
+        self.__rudder_angle = current_control_ang
         time_step = (
             self.get_parameter("rudder.actuation_execution_period_sec")
             .get_parameter_value()
             .double_value
         )
         kp = self.get_parameter("rudder.pid.kp").get_parameter_value().double_value
+        ki = self.get_parameter("rudder.pid.ki").get_parameter_value().double_value
+        kd = self.get_parameter("rudder.pid.kd").get_parameter_value().double_value
         cp = self.get_parameter("rudder.pid.cp").get_parameter_value().double_value
-        control_speed = 1 / time_step  # not sure if this is the right value to use
+        control_speed = (
+            self.get_parameter("rudder.actuation_speed_deg_per_sec")
+            .get_parameter_value()
+            .double_value
+        )
         self.__rudder_controller = RudderController(
-            current_heading, desired_heading, current_control_ang, time_step, kp, cp, control_speed
+            current_heading=current_heading,
+            desired_heading=desired_heading,
+            current_control_ang=current_control_ang,
+            time_step=time_step,
+            kp=kp,
+            ki=ki,
+            kd=kd,
+            cp=cp,
+            control_speed=control_speed,
         )
 
     def __init_sail_controller(self):
@@ -258,44 +277,67 @@ class LowLevelControlNode(Node):
             Optional[SimRudderActuation_Result]: The result message if successful.
         """
 
+        remaining_heading_error_deg = 0.0
+
         if self.get_parameter("rudder.disable_actuation").get_parameter_value().bool_value:
             self.get_logger().info("Rudder actuation disabled.")
         elif not self.gps:
             self.get_logger().error("No GPS Data available.")
+        elif not goal_handle.request.desired_heading.sail:
+            self.get_logger().info("DesiredHeading.sail is False; holding neutral rudder.")
+            self.__rudder_controller.reset_pid()
+            feedback_msg = SimRudderActuation.Feedback()
+            feedback_msg.rudder_angle = 0.0
+            self.__rudder_angle = 0.0
+            self.__rudder_controller.current_control_ang = 0.0
+            goal_handle.publish_feedback(feedback=feedback_msg)
         else:
-            self.get_logger().info("Rudder actuation enabled.")
+            self.get_logger().debug("Rudder actuation enabled.")
 
-            # NED compass headings (degrees, 0° north increasing CW) wrapped as
-            # unit-checked Heading objects at the message boundary.
-            current_heading = Heading.from_degrees(self.gps.heading.heading)
+            # NED compass heading (degrees, 0° north increasing CW).
             desired_heading = Heading.from_degrees(
                 goal_handle.request.desired_heading.heading.heading
             )
 
-            self.__rudder_controller.reset_setpoint(
-                desired_heading.degrees, current_heading.degrees
-            )
-            self.get_logger().info(
-                f"Current rudder angle: {self.__rudder_controller.current_control_ang} "
-                + f"Desired rudder angle: {self.__rudder_controller.setpoint}"
-            )
             feedback_msg = SimRudderActuation.Feedback()
             self._is_rudder_action_active = True
-            while not self.__rudder_controller.is_target_reached:
-                self.__rudder_controller.update_state()
+
+            # Run closed-loop PID ticks over one control window (re-reading live GPS heading
+            # and recalculating the rudder setpoint on EVERY tick so the controller reacts
+            # continuously as the boat turns, while keeping action execution bounded so newer
+            # desired_heading goals are picked up promptly).
+            dt = max(self.__rudder_controller.time_step, 1e-3)
+            max_ticks = max(1, int(round(self.pub_period / dt)))
+            for _ in range(max_ticks):
+                if self.gps is None:
+                    break
+                current_heading = Heading.from_degrees(self.gps.heading.heading)
+                self.__rudder_controller.step(
+                    current_heading_deg=current_heading.degrees,
+                    desired_heading_deg=desired_heading.degrees,
+                )
                 # Rudder angle (degrees) range-checked to ±30° at the boundary.
                 rudder_angle: RudderAngle = self.__rudder_controller.current_rudder_angle
                 feedback_msg.rudder_angle = rudder_angle.degrees
                 goal_handle.publish_feedback(feedback=feedback_msg)
                 self.__rudder_angle = rudder_angle.degrees
+                remaining_heading_error_deg = abs(self.__rudder_controller.heading_error_deg)
+                if (
+                    remaining_heading_error_deg <= 1.0
+                    and self.__rudder_controller.is_target_reached
+                ):
+                    break
                 self.rudder_action_feedback_rate.sleep()
-            self.get_logger().info(f"New rudder angle: {self.rudder_angle}")
-            self.get_logger().info("Rudder actuation complete.")
+
+            self.get_logger().debug(
+                f"Rudder actuation cycle complete: rudder={self.rudder_angle:.2f} deg, "
+                f"heading_err={remaining_heading_error_deg:.2f} deg"
+            )
 
         self._is_rudder_action_active = False
         goal_handle.succeed()
         result = SimRudderActuation.Result()
-        result.remaining_angular_distance = 0.0
+        result.remaining_angular_distance = float(remaining_heading_error_deg)
         return result
 
     @MutuallyExclusiveActionRoutine(action_type=SimSailTrimTabActuation)
@@ -338,15 +380,15 @@ class LowLevelControlNode(Node):
                 goal_handle.publish_feedback(feedback=feedback_msg)
                 self.__sail_trim_tab_angle = trim_tab_angle.degrees
                 self.sail_action_feedback_rate.sleep()
-            self.get_logger().info(
+            self.get_logger().debug(
                 f"New trim tab angle {self.__sail_controller.current_control_ang}"
             )
-            self.get_logger().info("Trim tab actuation complete.")
+            self.get_logger().debug("Trim tab actuation complete.")
         self._is_sail_action_active = False
         goal_handle.succeed()
 
         result = SimSailTrimTabActuation.Result()
-        result.remaining_angular_distance = 0.0
+        result.remaining_angular_distance = float(abs(self.__sail_controller.running_error))
         return result
 
     @property
